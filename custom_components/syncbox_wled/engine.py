@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 
 from .const import DEFAULT_BRIGHTNESS, DEFAULT_SMOOTHING, DEFAULT_SNAP, FPS, IDLE_TIMEOUT, STATUS_INTERVAL
-from .protocol import PORT, RGB, Frame, average, decode
+from .protocol import DEFAULT_COLS, DEFAULT_ROWS, PORT, RGB, Frame, average, decode
 from .sources import SourceFilter
 
 _LOGGER = logging.getLogger(__name__)
@@ -126,11 +126,17 @@ class SyncEngine:
     def _tick(self) -> None:
         have = self._smooth()
         f = self.frame
-        cols, rows = (f.cols, f.rows) if f else (0, 0)
         for o in self.outputs:
+            cols, rows = (f.cols, f.rows) if f else (0, 0)
             live = bool(have and self.enabled and o.enabled and not o.idle)
+            zones = self._cur
+            if o.test_colour is not None:  # calibrating: show it whatever the box is doing
+                live, cols, rows = True, DEFAULT_COLS, DEFAULT_ROWS
+                zones = [o.test_colour] * (cols * rows)
             try:
-                o.update(self._cur, cols, rows, self.brightness / 100.0 * o.brightness / 100.0, live)
+                if live:
+                    zones = o.calibration.apply(zones)
+                o.update(zones, cols, rows, self.brightness / 100.0 * o.brightness / 100.0, live)
             except Exception:  # noqa: BLE001 - one bad output must not stop the others
                 _LOGGER.exception("output %s failed", o.title)
 

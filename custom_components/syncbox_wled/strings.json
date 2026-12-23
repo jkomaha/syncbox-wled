@@ -223,6 +223,21 @@
       },
       "output_brightness": {
         "name": "Brightness"
+      },
+      "calibration_red": {
+        "name": "Red balance"
+      },
+      "calibration_green": {
+        "name": "Green balance"
+      },
+      "calibration_blue": {
+        "name": "Blue balance"
+      },
+      "calibration_saturation": {
+        "name": "Saturation"
+      },
+      "calibration_gamma": {
+        "name": "Gamma"
       }
     },
     "sensor": {

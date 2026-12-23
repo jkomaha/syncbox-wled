@@ -7,6 +7,20 @@ integration page, or from the room card's **Add a light to the sync**. Each outp
 When a [room layout](room-card.md) is saved, each placed output follows the room instead of the settings
 below, and outputs that aren't placed stay idle.
 
+## Colour calibration
+
+LEDs rarely show a colour the way the TV does. Each output has five settings, under **Configuration** on its device
+page and in the [room card](room-card.md#colour-calibration). They apply at once and leave colours unchanged by default.
+
+| Setting | Default | |
+|---|---|---|
+| Red, Green, Blue balance | 100 % | Turn down the channel that tints whites. Balance only reduces, so whites get slightly dimmer |
+| Saturation | 100 % | Above 100 % is more vivid, 0 % is greyscale |
+| Gamma | 1.0 | Above 1 makes midtones darker and richer; try 1.5–2.2 if colours look pale |
+
+A Hue entertainment area or a group of colour lights shares one calibration. WLED can apply its own gamma to
+streamed colours (its sync settings have a realtime gamma option); use one or the other, not both.
+
 ## The screen grid
 
 The box reports a **6 × 4 grid**: columns 0–5 left to right, rows 0–3 top to bottom.

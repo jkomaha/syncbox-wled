@@ -49,6 +49,21 @@ Everything is measured from the TV, facing it:
 
 Colours are sampled smoothly between the 6 × 4 zones, so a long strip shows a gradient rather than blocks.
 
+## Colour calibration
+
+Select a lamp or strip to see its **Colour** sliders: red, green and blue balance, saturation and gamma. They change the
+light as you drag, without Save, and apply to the whole output (every lamp in a Hue area, every run of a WLED).
+**Reset** puts them back to the defaults. What each one does: [Outputs](outputs.md#colour-calibration).
+
+**Show on light** puts white, grey or orange on the real light, even while the sync box is idle. To fix bluish whites:
+
+1. Show something white on the TV, select the light and press **White**.
+2. Lower **Blue** until the light matches, then **Green** if it still looks off.
+3. Check **Grey** and **Orange**, adjusting gamma and saturation if needed, then press **Off**.
+
+The colour also stops when you select another light, close the card, or after 5 minutes. Showing it needs an
+administrator account.
+
 ## Live preview
 
 While the box streams, the plan and the mini screen show live colours. **Test pattern** fills the screen with a

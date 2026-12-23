@@ -64,5 +64,6 @@ class OutputSwitch(OutputEntity, SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs) -> None:  # noqa: ANN003
         self.output.enabled = False
+        self.output.test_colour = None
         await self.output.stop()
         self.async_write_ha_state()

@@ -1,4 +1,4 @@
-"""Brightness, smoothing and snap threshold."""
+"""Brightness, smoothing, snap threshold and per-output colour calibration."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -24,10 +24,26 @@ NUMBERS = (
 )
 
 
+def _calibration(key: str, low: float, high: float, step: float, unit: str | None) -> SyncNumberDescription:
+    return SyncNumberDescription(key=f"calibration_{key}", attr=key, native_min_value=low, native_max_value=high,
+                                 native_step=step, native_unit_of_measurement=unit, mode=NumberMode.SLIDER,
+                                 entity_category=EntityCategory.CONFIG)
+
+
+CALIBRATION = (
+    _calibration("red", 0, 100, 1, PERCENTAGE),
+    _calibration("green", 0, 100, 1, PERCENTAGE),
+    _calibration("blue", 0, 100, 1, PERCENTAGE),
+    _calibration("saturation", 0, 200, 1, PERCENTAGE),
+    _calibration("gamma", 0.5, 3, 0.05, None),
+)
+
+
 async def async_setup_entry(hass, entry, async_add_entities) -> None:  # noqa: ANN001
     async_add_entities(SyncNumber(entry, d) for d in NUMBERS)
     for sid in output_subentries(entry):
-        async_add_entities([OutputBrightness(entry, sid, "output_brightness")], config_subentry_id=sid)
+        async_add_entities([OutputBrightness(entry, sid, "output_brightness"),
+                            *(OutputCalibration(entry, sid, d) for d in CALIBRATION)], config_subentry_id=sid)
 
 
 class SyncNumber(SyncBoxEntity, RestoreNumber):
@@ -69,4 +85,26 @@ class OutputBrightness(OutputEntity, RestoreNumber):
 
     async def async_set_native_value(self, value: float) -> None:
         self.output.brightness = float(value)
+        self.async_write_ha_state()
+
+
+class OutputCalibration(OutputEntity, RestoreNumber):
+    entity_description: SyncNumberDescription
+
+    def __init__(self, entry, subentry_id: str, description: SyncNumberDescription) -> None:  # noqa: ANN001
+        super().__init__(entry, subentry_id, description.key)
+        self.entity_description = description
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_number_data()) and last.native_value is not None:
+            setattr(self.output.calibration, self.entity_description.attr, float(last.native_value))
+
+    @property
+    def native_value(self) -> float:
+        return getattr(self.output.calibration, self.entity_description.attr)
+
+    async def async_set_native_value(self, value: float) -> None:
+        setattr(self.output.calibration, self.entity_description.attr, float(value))
+        self.output.refresh()
         self.async_write_ha_state()

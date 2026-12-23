@@ -89,6 +89,11 @@ function testPattern(cols, rows, t) {
   return z;
 }
 
+// Per-output colour calibration: number entities of the integration (see number.py), in display order.
+const CALIBRATION = [["red", "Red", 100, "%"], ["green", "Green", 100, "%"], ["blue", "Blue", 100, "%"],
+                     ["saturation", "Saturation", 100, "%"], ["gamma", "Gamma", 1, ""]];  // [key, label, default, unit]
+const TEST_COLOURS = [["White", [255, 255, 255]], ["Grey", [110, 110, 110]], ["Orange", [255, 120, 20]]];
+
 const rgb = c => c ? `rgb(${c.map(v => clamp(Math.round(v), 0, 255)).join(",")})` : null;
 
 class SyncBoxRoomCard extends HTMLElement {
@@ -100,10 +105,11 @@ class SyncBoxRoomCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass;
     if (!this._started) { this._started = true; this._init(); }
+    else this._paintCalibration();
   }
 
   connectedCallback() { if (this._started && !this._unsub) this._subscribe(); }
-  disconnectedCallback() { this._unsubscribe(); cancelAnimationFrame(this._raf); this._raf = null; }
+  disconnectedCallback() { this._unsubscribe(); this._stopTestColour(); cancelAnimationFrame(this._raf); this._raf = null; }
 
   async _init() {
     this.attachShadow({ mode: "open" });
@@ -439,9 +445,107 @@ class SyncBoxRoomCard extends HTMLElement {
       st.textContent = this._test ? "Test pattern (preview only)" : (this._live && this._live.streaming ? "Live" : "Sync box idle");
   }
 
+  /* ------------------------------------------------------------------ colour calibration (applies at once, no Save) */
+  _calEntities(out) {
+    return CALIBRATION.map(([key, label, def, unit]) => ({ key, label, def, unit, id: ((out || {}).calibration || {})[key] }))
+      .filter(c => c.id && this._hass.states[c.id] && !isNaN(parseFloat(this._hass.states[c.id].state)));
+  }
+
+  _calHtml(out) {
+    const cals = this._calEntities(out);
+    if (!cals.length) return "";
+    return `<div class="cal"><div class="lbl calhead">Colour <button data-cal-reset>Reset</button></div>
+      ${cals.map(c => {
+        const a = this._hass.states[c.id].attributes;
+        return `<label class="calrow"><span>${c.label}</span>
+          <input type="range" min="${a.min}" max="${a.max}" step="${a.step}" data-cal="${c.key}"><output data-cal-val="${c.key}"></output></label>`;
+      }).join("")}
+      <div class="caltest"><span>Show on light</span>${TEST_COLOURS.map(([n]) => `<button data-test-colour="${n}">${n}</button>`).join("")}
+        <button data-test-colour="">Off</button></div>
+      <div class="muted" id="calmsg">Applies to all of ${out.title}, straight away.</div></div>`;
+  }
+
+  _wireCalibration(el, out) {
+    el.querySelectorAll("[data-cal]").forEach(i => i.addEventListener("input", () => {
+      const c = this._calEntities(out).find(x => x.key === i.dataset.cal);
+      if (c) this._setCal(c, +i.value);
+    }));
+    const reset = el.querySelector("[data-cal-reset]");
+    if (reset) reset.addEventListener("click", () => this._calEntities(out).forEach(c => this._setCal(c, c.def)));
+    el.querySelectorAll("[data-test-colour]").forEach(b => b.addEventListener("click", () => {
+      const t = TEST_COLOURS.find(([n]) => n === b.dataset.testColour);
+      if (t) this._startTestColour(out.id, t); else this._stopTestColour();
+    }));
+    this._paintCalibration();
+    this._paintTestColour();
+  }
+
+  // Send at most every 100 ms while dragging, always ending on the last value.
+  _setCal(c, value) {
+    this._calHeld = this._calHeld || {};
+    const h = this._calHeld[c.id] = this._calHeld[c.id] || {};
+    h.value = value;  // shown instead of the entity's state until that has caught up
+    clearTimeout(h.release);
+    h.release = setTimeout(() => { delete this._calHeld[c.id]; this._paintCalibration(); }, 1500);
+    if (!h.timer) h.timer = setTimeout(() => {
+      h.timer = null;
+      this._hass.callService("number", "set_value", { entity_id: c.id, value: h.value })
+        .catch(e => this._calMsg(`Couldn't change ${c.label.toLowerCase()}: ${e.message || e}`));
+    }, 100);
+    this._paintCalibration();
+  }
+
+  _calMsg(text) { const m = this.shadowRoot.getElementById("calmsg"); if (m) m.textContent = text; }
+
+  _paintCalibration() {
+    const el = this.shadowRoot && this.shadowRoot.getElementById("panel");
+    const o = el && this._sel && !this._sel.tv && this._room.objects[this._sel.obj];
+    if (!o) return;
+    for (const c of this._calEntities(this._out(o.output))) {
+      const i = el.querySelector(`[data-cal=${c.key}]`), v = el.querySelector(`[data-cal-val=${c.key}]`);
+      if (!i) continue;
+      const held = (this._calHeld || {})[c.id], value = held ? held.value : parseFloat(this._hass.states[c.id].state);
+      if (+i.value !== value) i.value = value;
+      v.textContent = c.unit ? `${Math.round(value)} ${c.unit}` : value.toFixed(2);
+    }
+  }
+
+  // The colour shows for as long as this subscription lives; the server also ends it after 5 minutes.
+  async _startTestColour(output, [name, colour]) {
+    const old = this._testColour, mine = this._testColour = { output, name };
+    this._paintTestColour();
+    try {
+      const unsub = await this._hass.connection.subscribeMessage(m => {
+        if (m.active === false && this._testColour === mine) this._stopTestColour();
+      }, { type: "syncbox_wled/output/test", entry_id: this._entryId, output, colour }, { resubscribe: false });
+      if (this._testColour === mine) mine.unsub = unsub; else this._endSub(unsub);  // switched off meanwhile
+    } catch (e) {
+      if (this._testColour === mine) this._testColour = null;
+      this._calMsg(`Couldn't show the colour: ${e.message || e}`);
+    }
+    if (old) this._endSub(old.unsub);  // after the new one, so the light doesn't flash back to the screen
+    this._paintTestColour();
+  }
+
+  _stopTestColour() {
+    const t = this._testColour;
+    this._testColour = null;
+    if (t) { this._endSub(t.unsub); this._paintTestColour(); }
+  }
+
+  _endSub(unsub) { if (unsub) Promise.resolve().then(unsub).catch(() => { /* connection already gone */ }); }
+
+  _paintTestColour() {
+    if (!this.shadowRoot) return;
+    const name = this._testColour ? this._testColour.name : "";
+    this.shadowRoot.querySelectorAll("[data-test-colour]").forEach(b => b.classList.toggle("on", !!name && b.dataset.testColour === name));
+  }
+
   /* ------------------------------------------------------------------ side panel */
   _drawPanel() {
     const el = this.shadowRoot.getElementById("panel"), r = this._room;
+    const cur = this._sel && !this._sel.tv && r.objects[this._sel.obj];
+    if (this._testColour && (!cur || cur.output !== this._testColour.output)) this._stopTestColour();
     if (!this._sel) { el.innerHTML = `<div class="muted">Select a lamp, strip or the TV to edit it.</div>`; return; }
     if (this._sel.tv) {
       const tv = tvOf(r);
@@ -502,8 +606,10 @@ class SyncBoxRoomCard extends HTMLElement {
         <div class="btns"><button data-act="add">+ Corner after ${this._sel.pt !== null ? this._sel.pt + 1 : "last"}</button>
         <button data-act="ceil">All at ceiling</button><button data-act="rev">Reverse LEDs</button></div>`;
     }
+    html += this._calHtml(this._out(o.output));
     html += `<div class="btns"><button class="danger" data-act="remove">Remove from room</button></div>`;
     el.innerHTML = html;
+    this._wireCalibration(el, this._out(o.output));
 
     const setZ = z => {
       z = clamp(+z, 0, r.height);  // metres
@@ -686,6 +792,12 @@ const CSS = `
   .row { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; } .row input { width: 64px; }
   .zrow { display: flex; gap: 6px; align-items: center; } .zrow input[type=range] { flex: 1; } .zrow input[type=number] { width: 60px; }
   .presets { display: flex; gap: 4px; margin: 6px 0; flex-wrap: wrap; } .presets button { padding: 3px 8px; font-size: .85em; }
+  .cal { margin-top: 12px; } .calhead { display: flex; justify-content: space-between; align-items: center; }
+  .calhead button, .caltest button { padding: 3px 8px; font-size: .85rem; text-transform: none; letter-spacing: 0; }
+  .calrow { display: flex; gap: 8px; align-items: center; margin: 4px 0; } .calrow span { width: 76px; } .calrow input { flex: 1; min-width: 0; }
+  .calrow output { width: 48px; text-align: right; font-variant-numeric: tabular-nums; }
+  .caltest { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; margin-top: 8px; } .caltest span { flex-basis: 100%; }
+  .caltest button.on { background: var(--primary-color); color: var(--text-primary-color, #fff); border-color: var(--primary-color); }
   .btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   table.pts { border-collapse: collapse; width: 100%; font-size: .9em; }
   table.pts th { font-weight: 400; color: var(--secondary-text-color); text-align: left; }

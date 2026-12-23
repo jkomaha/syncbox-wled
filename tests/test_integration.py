@@ -316,3 +316,65 @@ async def test_second_box_does_not_change_the_colours(hass, caplog):
     await hass.async_block_till_done()
     assert entry.options == {} and entry.runtime_data.sources.box_ip is None
     await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_calibration_entities_and_test_colour(hass, hass_ws_client):
+    from homeassistant.core import State
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import (
+        async_fire_time_changed, mock_restore_cache_with_extra_data,
+    )
+    from datetime import timedelta
+
+    turn_on = async_mock_service(hass, "light", "turn_on")
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id=DOMAIN, data={}, subentries_data=[
+        {"data": {"entity_id": ["light.lamp"], "region": "all", "rate": 20, "transition": 0, "restore": False},
+         "subentry_type": "light", "title": "Lamp", "unique_id": None}])
+    # green was calibrated before the restart
+    mock_restore_cache_with_extra_data(hass, [(State("number.lamp_green_balance", "80"), {
+        "native_value": 80, "native_min_value": 0, "native_max_value": 100, "native_step": 1,
+        "native_unit_of_measurement": "%"})])
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    out = entry.runtime_data.outputs[0]
+    assert out.calibration.green == 80 and out.calibration.blue == 100
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "syncbox_wled/room/get"})
+    ids = (await ws.receive_json())["result"]["outputs"][0]["calibration"]
+    assert set(ids) == {"red", "green", "blue", "saturation", "gamma"}
+    assert hass.states.get(ids["gamma"]).state == "1.0"
+    await hass.services.async_call("number", "set_value", {"entity_id": ids["blue"], "value": 60}, blocking=True)
+    assert out.calibration.blue == 60
+
+    # white on the lamp although the box is silent and the output is switched off
+    out.enabled = False
+    await ws.send_json({"id": 2, "type": "syncbox_wled/output/test", "output": out.subentry_id, "colour": [255, 255, 255]})
+    assert (await ws.receive_json())["success"]
+    await asyncio.sleep(0.15)
+    assert turn_on[-1].data["rgb_color"] == [255, 204, 153]
+    # one more notch on the slider reaches the lamp although the change is tiny
+    await hass.services.async_call("number", "set_value", {"entity_id": ids["blue"], "value": 59}, blocking=True)
+    await asyncio.sleep(0.15)
+    assert turn_on[-1].data["rgb_color"] == [255, 204, 150]
+
+    # switching colour: ending the old subscription must not end the new one
+    await ws.send_json({"id": 3, "type": "syncbox_wled/output/test", "output": out.subentry_id, "colour": [255, 120, 0]})
+    assert (await ws.receive_json())["success"]
+    await ws.send_json({"id": 4, "type": "unsubscribe_events", "subscription": 2})
+    assert (await ws.receive_json())["success"]
+    assert out.test_colour == (255, 120, 0)
+
+    # it ends by itself, and tells the card
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=301))
+    ev = await ws.receive_json()
+    assert ev["id"] == 3 and ev["event"] == {"active": False} and out.test_colour is None
+
+    # a closed card (lost connection) ends it too
+    await ws.send_json({"id": 5, "type": "syncbox_wled/output/test", "output": out.subentry_id, "colour": [9, 9, 9]})
+    assert (await ws.receive_json())["success"] and out.test_colour == (9, 9, 9)
+    await ws.close()
+    await hass.async_block_till_done()
+    assert out.test_colour is None
+    await hass.config_entries.async_unload(entry.entry_id)

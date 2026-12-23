@@ -36,7 +36,7 @@ The box's device shows:
 ## 3. Add outputs
 
 On the integration's page use **Add WLED output**, **Add Hue entertainment area** or **Add colour lights**.
-Each output is its own device with a **Sync** switch and a **Brightness**. Details: [Outputs](outputs.md).
+Each output is its own device with a **Sync** switch, a **Brightness** and colour calibration. Details: [Outputs](outputs.md).
 
 ## 4. Optional: the room card
 

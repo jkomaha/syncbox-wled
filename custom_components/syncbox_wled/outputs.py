@@ -13,6 +13,7 @@ import time
 
 from homeassistant.core import HomeAssistant
 
+from .calibration import Calibration
 from .const import DDP_PORT
 from .regions import average, region_cells
 from .roommap import sample
@@ -28,11 +29,17 @@ class OutputBase:
         self.title = title
         self.enabled = True
         self.brightness = 100.0  # per-output %, restored by its number entity
+        self.calibration = Calibration()  # applied by the engine; restored by its number entities
+        self.test_colour: tuple[int, int, int] | None = None  # shown instead of the screen while calibrating
         self.room = None  # placement from the room card; overrides the configured mapping when set
         self.idle = False  # True when a room layout exists but this output isn't placed in it
 
     def update(self, zones, cols: int, rows: int, brightness: float, live: bool) -> None:  # noqa: ANN001
         raise NotImplementedError
+
+    def refresh(self) -> None:
+        """Colours changed by the user's hand: show even a small difference at the next update."""
+        return None
 
     async def stop(self) -> None:
         """Release the lights (output may be resumed later)."""
@@ -92,6 +99,9 @@ class LightOutput(OutputBase):
         self._last_send = 0.0
         self._last_sent: tuple[tuple[int, int, int], int] | None = None
         self._scene = "syncbox_restore_" + subentry_id.lower()
+
+    def refresh(self) -> None:
+        self._last_sent = None  # skip the "too similar to resend" check once
 
     def _has_colour(self, entity_id: str) -> bool:
         st = self.hass.states.get(entity_id)

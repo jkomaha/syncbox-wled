@@ -14,7 +14,8 @@ from types import MappingProxyType
 
 from homeassistant.config_entries import ConfigEntryState, ConfigSubentry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .const import (
@@ -26,6 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CARD_URL = f"/{DOMAIN}/syncbox-room-card.js"
 DEFAULT_ROOM = {"width": 5.0, "depth": 4.0, "height": 2.5, "objects": []}
+TEST_COLOUR_TIMEOUT = 300  # s before a calibration test colour switches itself off
 LIVE_INTERVAL = 0.1  # s between live colour pushes to the card
 
 
@@ -76,6 +78,7 @@ async def async_setup_room_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_save)
     websocket_api.async_register_command(hass, ws_live)
     websocket_api.async_register_command(hass, ws_add_output)
+    websocket_api.async_register_command(hass, ws_test_colour)
 
 
 def _entry(hass: HomeAssistant, entry_id: str | None):  # noqa: ANN202
@@ -87,15 +90,19 @@ def _entry(hass: HomeAssistant, entry_id: str | None):  # noqa: ANN202
 
 async def _describe_outputs(hass: HomeAssistant, entry, room: dict) -> list[dict]:  # noqa: ANN001
     from . import layout_from
+    from .number import CALIBRATION
     from .roommap import loop_object
 
     w, d, h = room["width"], room["depth"], room["height"]
+    reg = er.async_get(hass)
     outs: list[dict] = []
     for sid, sub in entry.subentries.items():
         out = entry.runtime_data.output(sid)
         if out is None:
             continue
         item: dict[str, Any] = {"id": sid, "type": sub.subentry_type, "title": sub.title}
+        item["calibration"] = {d.attr: eid for d in CALIBRATION if (eid := reg.async_get_entity_id(
+            "number", DOMAIN, f"{entry.entry_id}_{sid}_{d.key}"))}
         if sub.subentry_type == SUB_WLED:
             n = int(sub.data[CONF_LED_COUNT])
             item["led_count"] = n
@@ -139,7 +146,7 @@ COLOUR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
 
 def _candidates(hass: HomeAssistant, entry) -> dict:  # noqa: ANN001
     """Every WLED controller and every colour light in Home Assistant (any area) not already driven by this sync box."""
-    from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
+    from homeassistant.helpers import area_registry as ar, device_registry as dr
 
     used_hosts = {s.data.get(CONF_HOST) for s in entry.subentries.values() if s.subentry_type in (SUB_WLED, SUB_TWINKLY)}
     used_lights = {e for s in entry.subentries.values() if s.subentry_type == SUB_LIGHT for e in s.data.get(CONF_ENTITIES, [])}
@@ -278,4 +285,43 @@ def ws_live(hass: HomeAssistant, connection, msg: dict) -> None:  # noqa: ANN001
 
     connection.subscriptions[msg["id"]] = async_track_time_interval(
         hass, push, timedelta(seconds=LIVE_INTERVAL))
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/output/test", vol.Optional("entry_id"): str, vol.Required("output"): str,
+    vol.Required("colour"): vol.All([vol.All(vol.Coerce(int), vol.Range(min=0, max=255))], vol.Length(min=3, max=3)),
+})
+@websocket_api.require_admin
+@callback
+def ws_test_colour(hass: HomeAssistant, connection, msg: dict) -> None:  # noqa: ANN001
+    """Show one colour on an output while subscribed (closing the card or losing the connection ends it)."""
+    entry = _entry(hass, msg.get("entry_id"))
+    out = entry.runtime_data.output(msg["output"]) if entry else None
+    if out is None:
+        connection.send_error(msg["id"], "not_found", "No such output")
+        return
+    colour = tuple(msg["colour"])
+    out.test_colour = colour
+    out.refresh()
+
+    @callback
+    def clear() -> None:
+        if out.test_colour is colour:  # a newer test colour may have replaced this one
+            out.test_colour = None
+            out.refresh()
+
+    @callback
+    def expire(_now) -> None:  # noqa: ANN001
+        clear()
+        connection.send_message(websocket_api.event_message(msg["id"], {"active": False}))
+
+    cancel_timer = async_call_later(hass, TEST_COLOUR_TIMEOUT, expire)
+
+    @callback
+    def stop() -> None:
+        cancel_timer()
+        clear()
+
+    connection.subscriptions[msg["id"]] = stop
     connection.send_result(msg["id"])

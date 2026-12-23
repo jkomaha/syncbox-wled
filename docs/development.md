@@ -6,6 +6,7 @@ custom_components/syncbox_wled/
   layout.py        rectangle loop → LED mapping
   regions.py       screen regions, paths and WLED segments
   roommap.py       room placement → screen position (mirrored in the card's JS)
+  calibration.py   per-output colour balance, saturation and gamma
   engine.py        receive, smooth and feed every output
   outputs.py       WLED (DDP) and colour-light outputs
   hue_output.py    Hue Entertainment output, hue_stream.py the DTLS client

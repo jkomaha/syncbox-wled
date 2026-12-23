@@ -2,6 +2,12 @@
 
 All notable changes. Versions follow the GitHub releases.
 
+## Unreleased
+
+* Colour calibration for every output: red, green and blue balance, saturation and gamma, as sliders in the room card
+  and as entities. Defaults leave colours unchanged.
+* The room card can show white, grey or orange on the real light while calibrating, even when the sync box is idle.
+
 ## 0.6.3 (2026-12-21)
 
 * Fixed lights flickering when two sync boxes are on the same network (#2). The integration now follows one box and

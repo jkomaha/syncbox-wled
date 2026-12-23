@@ -24,6 +24,11 @@ On older versions, turn off Wi-Fi sync on the other box or unplug it.
 After an update the browser still has the old card. Hard refresh (Ctrl/Cmd + Shift + R). On the companion app,
 clear the frontend cache from the app's settings.
 
+## Colours don't match the TV
+
+Whites that look blue, or colours that look pale, can be corrected per output: see
+[Colour calibration](room-card.md#colour-calibration).
+
 ## A WLED stays dark
 
 * The WLED itself must be **on**. A WLED switched off (from its app, Home Assistant, HomeKit, a scene) ignores the stream.

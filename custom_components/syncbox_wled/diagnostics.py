@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import asdict
 from typing import Any
 
 from homeassistant.components.diagnostics import async_redact_data
@@ -33,6 +34,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry) -> dict
             "room_objects": len((engine.room or {}).get("objects", [])) if getattr(engine, "room", None) else 0,
             "outputs": [
                 {"id": o.subentry_id, "type": type(o).__name__, "enabled": o.enabled, "brightness": o.brightness,
+                 "calibration": asdict(o.calibration), "test_colour": o.test_colour,
                  "placed": o.room is not None, "idle": getattr(o, "idle", False),
                  "active": getattr(o, "active", None), "error": getattr(o, "error", None)}
                 for o in engine.outputs

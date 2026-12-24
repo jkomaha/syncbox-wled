@@ -11,6 +11,7 @@ from types import MappingProxyType
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -21,17 +22,19 @@ from .const import (
     CONF_SIDE_1, CONF_SIDE_2, CONF_SIDE_3, CONF_SIDE_4, CONF_START_CORNER, CONF_TRANSITION, DOMAIN, SUB_HUE,
     SUB_LIGHT, SUB_TWINKLY, SUB_WLED, CONF_MIRROR, CONF_TREE_HEIGHT, CONF_TREE_MAPPING, signal_update,
 )
-from .engine import SyncEngine
+from .engine import BoxReceiver, SyncEngine
 from .hue_output import HueOutput
 from .layout import LoopLayout, Mapper
 from .outputs import LightOutput, WledOutput
 from .regions import SegmentMapper, parse_segments
-from .room import apply_room, async_load_room, async_setup_room_api
+from .layout_store import LayoutStorageError, LayoutStoreError, async_load_state, settled
+from .repairs import clear_suggestion, update_suggestion
+from .room import _layout_lock, apply_room, async_setup_room_api, show_state
 
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = [Platform.SWITCH, Platform.NUMBER, Platform.SENSOR, Platform.BINARY_SENSOR]
+PLATFORMS = [Platform.SELECT, Platform.SWITCH, Platform.NUMBER, Platform.SENSOR, Platform.BINARY_SENSOR]
 WLED_KEYS = (CONF_HOST, CONF_LED_COUNT, CONF_START_CORNER, CONF_DIRECTION, CONF_SIDE_1, CONF_SIDE_2, CONF_SIDE_3,
              CONF_SIDE_4, CONF_OFFSET)
 HUE_KEYS = (CONF_HUE_HOST, CONF_HUE_APP_KEY, CONF_HUE_CLIENT_KEY, CONF_HUE_CONFIG)
@@ -108,19 +111,38 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: SyncBoxConfigEntry) -> bool:
     engine = SyncEngine(lambda: async_dispatcher_send(hass, signal_update(entry.entry_id)),
-                        entry.options.get(CONF_BOX_IP))
+                        entry.options.get(CONF_BOX_IP), hass.data.setdefault(f"{DOMAIN}_receiver", BoxReceiver()))
+    if entry.options.get(CONF_BOX_IP):
+        engine.on_sources = lambda found, silent: update_suggestion(hass, entry, engine, found, silent)
     for sub in entry.subentries.values():
         try:
             if (out := build_output(hass, sub)) is not None:
                 engine.outputs.append(out)
+                if sub.subentry_type == SUB_HUE:
+                    engine.presets[sub.subentry_id] = sub.data.get("preset", {})
         except Exception:  # noqa: BLE001 - a broken output must not take the box down
             _LOGGER.exception("Could not set up output %s", sub.title)
-    engine.room = await async_load_room(hass, entry.entry_id)
-    apply_room(engine, engine.room)
-    await engine.start()
-    entry.runtime_data = engine
+    async with _layout_lock(hass, entry.entry_id):  # a save may still be finishing during a reload
+        try:
+            state = await async_load_state(hass, entry.entry_id)
+        except LayoutStoreError as err:
+            for out in engine.outputs:
+                out.close()
+            retry = isinstance(err, LayoutStorageError)  # a damaged file needs the user first
+            raise (ConfigEntryNotReady if retry else ConfigEntryError)(str(err)) from err
+        engine.room = state["live"]
+        settled(hass, entry.entry_id)
+        show_state(engine, state)
+        apply_room(engine, engine.room)
+        entry.runtime_data = engine
     entry.async_on_unload(entry.add_update_listener(_reload))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    try:
+        await engine.start()
+    except Exception:
+        await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        await engine.stop()
+        raise
     return True
 
 
@@ -132,4 +154,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: SyncBoxConfigEntry) -> 
     ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if ok:
         await entry.runtime_data.stop()
+        clear_suggestion(hass, entry)
     return ok

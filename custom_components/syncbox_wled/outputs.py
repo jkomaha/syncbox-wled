@@ -6,6 +6,7 @@ every engine tick, ~40 Hz, from the event loop) and ``async stop()``.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import socket
 import struct
@@ -13,13 +14,15 @@ import time
 
 from homeassistant.core import HomeAssistant
 
-from .const import DDP_PORT
+from .const import DDP_PORT, FPS
 from .regions import average, region_cells
-from .roommap import sample
+from .roommap import sample_source
 
 _LOGGER = logging.getLogger(__name__)
 
 RELEASE_AFTER = 5.0  # s without screen data before plain lights are restored
+IDENTIFY_FOR = 0.85  # s
+HIGHLIGHT = (255, 235, 186)
 
 
 class OutputBase:
@@ -31,20 +34,67 @@ class OutputBase:
         self.room = None  # placement from the room card; overrides the configured mapping when set
         self.idle = False  # True when a room layout exists but this output isn't placed in it
 
+    live = False  # the engine is sending screen colours to this output
+    flashes_alone = False  # Identify works without sync: the light returns by itself and nothing has to be remembered
+    identify_until = 0.0
+    identify_range = None
+    _flash: asyncio.Task | None = None
+    _ending = 0  # stop() calls in progress; they end a flash early
+    _closed = False
+
+    def pulse(self, now):
+        """Brief warm highlight with smooth fade."""
+        return min(1.0, max(0.0, (self.identify_until - now) * 2))
+
+    @property
+    def _flashing(self) -> bool:
+        return self._flash is not None and not self._flash.done()
+
+    def _highlighting(self) -> float:
+        return 0.0 if self._ending else self.pulse(time.monotonic())
+
+    async def flash(self, channels: set[int] | None = None) -> None:
+        """Show the highlight while nothing is being sent. Afterwards the light goes back to what it was doing."""
+        if not (self._flashing or self._ending or self._closed):
+            self._flash = asyncio.get_running_loop().create_task(self._flash_until_done())
+
+    async def _flash_until_done(self) -> None:
+        try:
+            await self._run_flash()
+            while self._highlighting() and not self.live:  # tapped again while the light was being put back
+                await self._run_flash()
+        except Exception:  # noqa: BLE001 - nobody waits for this task
+            _LOGGER.exception("Could not identify %s", self.title)
+
+    async def _run_flash(self) -> None:
+        raise NotImplementedError
+
     def update(self, zones, cols: int, rows: int, brightness: float, live: bool) -> None:  # noqa: ANN001
         raise NotImplementedError
 
     async def stop(self) -> None:
-        """Release the lights (output may be resumed later)."""
+        """Release the lights (output may be resumed later). A flash ends and puts its light back first."""
+        self._ending += 1
+        try:
+            if self._flashing:
+                await asyncio.wait({self._flash})
+                self.identify_until = 0.0
+            await self._release()
+        finally:
+            self._ending -= 1
+
+    async def _release(self) -> None:
         return None
 
     def close(self) -> None:
-        """Free resources at unload."""
-        return None
+        """Free resources at unload, after stop()."""
+        self._closed = True
 
 
 class WledOutput(OutputBase):
     """DDP to a WLED controller (port 4048)."""
+
+    flashes_alone = True
 
     def __init__(self, subentry_id: str, title: str, host: str, led_count: int, mapper) -> None:  # noqa: ANN001
         super().__init__(subentry_id, title)
@@ -59,6 +109,32 @@ class WledOutput(OutputBase):
         if not live:
             return  # WLED falls back to its own effect after its realtime timeout
         data = (self.room or self.mapper).render(zones, cols, rows, brightness)
+        if pulse := self.pulse(time.monotonic()):
+            data = self._highlight(data, brightness * pulse)
+        self._send(data)
+
+    def _highlight(self, data: bytes, brightness: float) -> bytearray:
+        data = bytearray(data)
+        first, last = self.identify_range or (0, self.led_count - 1)
+        pixel = bytes(int(v * brightness) for v in HIGHLIGHT)
+        for i in range(max(0, first), min(self.led_count, last+1)):
+            if getattr(self, "check_section", False):
+                colour = (255,255,255) if i == first else (255,100,0) if i == last else (0,240,170)
+                data[3*i:3*i+3] = bytes(int(v * brightness) for v in colour)
+            else:
+                data[3*i:3*i+3] = pixel
+        return data
+
+    async def _run_flash(self) -> None:
+        black = bytes(self.led_count * 3)
+        while not self.live:
+            pulse = self._highlighting()
+            self._send(self._highlight(black, (self.brightness or 100) / 100 * pulse) if pulse else black)
+            if not pulse:
+                return  # without new frames WLED returns to its own state, on or off, after its realtime timeout
+            await asyncio.sleep(1 / FPS)
+
+    def _send(self, data: bytes) -> None:
         try:
             for offset in range(0, len(data), 1440):
                 chunk = data[offset:offset + 1440]
@@ -70,6 +146,7 @@ class WledOutput(OutputBase):
             _LOGGER.debug("DDP send to %s failed: %s", self.host, err)
 
     def close(self) -> None:
+        super().close()
         self._tx.close()
 
 
@@ -90,6 +167,7 @@ class LightOutput(OutputBase):
         self._active = False
         self._last_live = 0.0
         self._last_send = 0.0
+        self._highlighted = False
         self._last_sent: tuple[tuple[int, int, int], int] | None = None
         self._scene = "syncbox_restore_" + subentry_id.lower()
 
@@ -115,15 +193,24 @@ class LightOutput(OutputBase):
             self._active = True
             if self.restore:
                 self._call("scene", "create", {"scene_id": self._scene, "snapshot_entities": self.entity_ids})
-        if now - self._last_send < self.period:
+        pulse = self.pulse(now)
+        if pulse and self._highlighted:
+            return
+        if now - self._last_send < self.period and not pulse and not self._highlighted:
             return
         if self._grid != (cols, rows):
             self._cells = region_cells(self.region, cols, rows)
             self._grid = (cols, rows)
-        rgb = sample(zones, cols, rows, *self.room) if self.room else average(zones, self._cells)
+        rgb = sample_source(zones, cols, rows, self.room) if self.room else average(zones, self._cells)
+        if pulse:
+            rgb = (255, 235, 186)
+            self._last_send = now
+        if self._highlighted and not pulse:
+            self._last_sent = None
+        self._highlighted = bool(pulse)
         peak = max(rgb)
         norm = tuple(int(v * 255 / peak) for v in rgb) if peak > 0 else (255, 255, 255)
-        bri = max(10, min(255, int(peak * brightness)))
+        bri = max(1, min(255, int(max(10, peak) * brightness)))
         if self._last_sent:
             (pc, pb) = self._last_sent
             if max(abs(a - b) for a, b in zip(norm, pc)) < 6 and abs(bri - pb) < 6 and now - self._last_send < 5:
@@ -139,6 +226,7 @@ class LightOutput(OutputBase):
             self._call("light", "turn_on", {"entity_id": white, "brightness": bri, "transition": self.transition})
 
     async def stop(self) -> None:
+        self._last_sent = None
         if self._active and self.restore:
             await self.hass.services.async_call("scene", "turn_on", {"entity_id": f"scene.{self._scene}"})
         self._active = False
